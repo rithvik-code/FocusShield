@@ -41,6 +41,15 @@ export interface AppConfig {
     /** Enabled only when a plausible payee VPA is configured. */
     enabled: boolean;
   };
+  /** Razorpay hosted checkout + signed webhook (automatic confirmation). */
+  razorpay: {
+    keyId: string;
+    keySecret: string;
+    /** HMAC secret set on the webhook in the Razorpay dashboard. */
+    webhookSecret: string;
+    /** Payment links are offered only when both API keys exist. */
+    enabled: boolean;
+  };
 }
 
 function env(name: string, fallback = ""): string {
@@ -59,6 +68,17 @@ function upiConfig(): AppConfig["upi"] {
     orderTtlMs: ttlMinutes * 60_000,
     storePath: env("UPI_ORDER_STORE_PATH", "./data/upi-orders.json"),
     enabled: isPlausibleVpa(payeeVpa),
+  };
+}
+
+function razorpayConfig(): AppConfig["razorpay"] {
+  const keyId = env("RAZORPAY_KEY_ID").trim();
+  const keySecret = env("RAZORPAY_KEY_SECRET").trim();
+  return {
+    keyId,
+    keySecret,
+    webhookSecret: env("RAZORPAY_WEBHOOK_SECRET").trim(),
+    enabled: keyId.length > 0 && keySecret.length > 0,
   };
 }
 
@@ -92,5 +112,6 @@ export function loadConfig(): AppConfig {
     corsOrigin: env("CORS_ORIGIN", "http://localhost:8080"),
     adminApiKey: env("ADMIN_API_KEY"),
     upi: upiConfig(),
+    razorpay: razorpayConfig(),
   };
 }

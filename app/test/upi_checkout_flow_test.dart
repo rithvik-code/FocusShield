@@ -44,7 +44,11 @@ class _FakeApi extends ApiClient {
   }
 }
 
-UpiOrder _order({String reference = 'FS-TEST01', int ttlMinutes = 30}) {
+UpiOrder _order({
+  String reference = 'FS-TEST01',
+  int ttlMinutes = 30,
+  String? paymentLink,
+}) {
   return UpiOrder(
     orderId: 'order-$reference',
     reference: reference,
@@ -54,6 +58,7 @@ UpiOrder _order({String reference = 'FS-TEST01', int ttlMinutes = 30}) {
     payeeName: 'FocusShield',
     claimToken: 'claim-secret-for-$reference',
     recoveryCode: 'ABCD-EFGH-JKLM-NPQR',
+    paymentLink: paymentLink,
     expiresAt: DateTime.now()
         .add(Duration(minutes: ttlMinutes))
         .millisecondsSinceEpoch,
@@ -103,6 +108,27 @@ void main() {
     expect(find.text('ABCD-EFGH-JKLM-NPQR'), findsOneWidget);
     expect(memory.data['upi_pending_order_v1'], contains('FS-TEST01'));
     expect(memory.data['upi_pending_order_v1'], contains('ABCD-EFGH-JKLM-NPQR'));
+
+    await _dispose(tester);
+  });
+
+  testWidgets('a Razorpay link is offered when the server provides one',
+      (tester) async {
+    tester.view.physicalSize = const Size(900, 1800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final memory = _MemoryStore();
+    final api = _FakeApi(_order(
+      reference: 'FS-LINK01',
+      paymentLink: 'https://rzp.io/i/abc123',
+    ));
+
+    await tester.pumpWidget(_screen(api: api, memory: memory));
+    await _settle(tester);
+
+    expect(find.textContaining('securely'), findsOneWidget);
+    expect(find.textContaining('Confirmed automatically'), findsOneWidget);
 
     await _dispose(tester);
   });

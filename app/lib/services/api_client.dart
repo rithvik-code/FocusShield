@@ -17,6 +17,7 @@ class UpiOrder {
     required this.claimToken,
     required this.expiresAt,
     this.recoveryCode,
+    this.paymentLink,
   });
 
   final String orderId;
@@ -31,6 +32,10 @@ class UpiOrder {
   /// Printed once at creation so a reinstall can restore the unlock with the
   /// reference. Null for orders created before recovery codes existed.
   final String? recoveryCode;
+
+  /// Razorpay hosted checkout URL. Present only when the backend has Razorpay
+  /// keys configured; payment there confirms automatically via webhook.
+  final String? paymentLink;
 
   /// True once the server will no longer accept this order for payment.
   bool get isExpired =>
@@ -47,6 +52,7 @@ class UpiOrder {
         'claimToken': claimToken,
         'expiresAt': expiresAt,
         if (recoveryCode != null) 'recoveryCode': recoveryCode,
+        if (paymentLink != null) 'paymentLink': paymentLink,
       };
 
   factory UpiOrder.fromJson(Map<String, dynamic> json) {
@@ -60,6 +66,7 @@ class UpiOrder {
       claimToken: json['claimToken'] as String,
       expiresAt: (json['expiresAt'] as num).toInt(),
       recoveryCode: json['recoveryCode'] as String?,
+      paymentLink: json['paymentLink'] as String?,
     );
   }
 }

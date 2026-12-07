@@ -145,6 +145,44 @@ curl -X POST "http://127.0.0.1:8787/upi/orders/FS-XXXXXX/confirm?allowExpired=1"
 - **The buyer returns from the UPI app.** The screen re-checks on app resume, not only on the 5-second timer.
 - **The buyer reinstalls or moves to a new phone.** They use **Restore purchase → Bought with UPI?** with the `FS-XXXXXX` reference plus the recovery code shown at checkout. The server re-issues the same signed unlock, but only because the order is already marked paid.
 
+### What the unlock actually gives you
+
+The paid tier is enforced, not just advertised. Every gate reads the same `unlockedProvider`, which is backed by the signed token:
+
+- **Identity** — a gold `ProBadge` in the home app bar and settings, a gradient “Your focus, unlocked” card on home, and a one-time “You're Pro” welcome dialog after the first successful claim.
+- **Timer** — free is capped at 25 minutes with Focus only; Pro unlocks 2-hour sessions, the 50/90/120-minute presets, Deep work and Pomodoro.
+- **Blocker** — custom allow/block rules remain Pro-only.
+- **Stats** — the 7-day trend chart and day streak sit behind `ProGate`; totals and history stay free.
+- **Export** — sessions and rules are serialised to JSON on the clipboard.
+- **Silent claim** — opening the app after paying checks the saved order once and activates the unlock without visiting checkout.
+
+### Automatic confirmation with Razorpay (optional)
+
+With three env vars set, checkout also offers a hosted Razorpay payment link and the webhook confirms the order by itself — no admin click:
+
+```bash
+RAZORPAY_KEY_ID=rzp_test_xxxxxxxx      # Dashboard → Account & Settings → API Keys
+RAZORPAY_KEY_SECRET=xxxxxxxxxxxxxxxx
+RAZORPAY_WEBHOOK_SECRET=whsec_xxxxxxxx # the secret you type when creating the webhook
+```
+
+**Keys to create**
+
+1. Sign up at dashboard.razorpay.com and complete KYC (needed for settlements; Test mode works before that).
+2. Switch to **Test mode**, then **Account & Settings → API Keys → Generate Test Key**. Copy the Key ID and Key Secret — those are the first two vars.
+3. **Settings → Webhooks → Add New Webhook**:
+   - URL: `https://<your-public-domain>/webhooks/razorpay` (must be public HTTPS; `127.0.0.1` cannot receive it)
+   - Active events: `payment_link.paid` (optionally also `payment.captured`)
+   - Secret: generate 32+ random chars, paste it there and into `RAZORPAY_WEBHOOK_SECRET`
+4. Repeat in **Live mode** with live keys when you go live.
+
+Behaviour:
+
+- `POST /upi/orders` creates the local order first, then a Razorpay payment link (`reference_id` = `FS-XXXXXX`, `notes.orderId`). A Razorpay outage only omits the link — the direct-UPI QR still works.
+- `POST /webhooks/razorpay` verifies `X-Razorpay-Signature` = HMAC-SHA256(raw body, secret) in constant time, rejects a forged signature with `401`, refuses an amount that does not match the stored order, and is idempotent on replay.
+- A confirmed webhook runs the same `markPaid` + entitlement write as the operator console, so the app's normal polling claims the unlock within 5 seconds.
+- `payment_link.paid`, `payment.captured` and `order.paid` are accepted; anything else is acknowledged and ignored.
+
 ### Restoring on a new device
 
 At checkout the app shows a **recovery code** like `ABCD-EFGH-JKLM-NPQR` (16 unambiguous characters, 80 bits) next to the reference, with a copy button. It is shown once, stored server-side only as a SHA-256 hash, and is the only thing that proves ownership after a reinstall — the reference alone is visible in the payment note, so it is not enough.
@@ -194,7 +232,7 @@ Filtering is on-device. No browsing history, DNS queries or query logs are store
 
 ## Verification status
 
-Verified in this environment: `flutter analyze` (clean), `flutter test` (38/38), backend `npm run typecheck` (clean) and `npm test` (34/34), plus a live `POST /upi/orders` → `pending` → admin `confirm` (by reference) → signed `upi` token round trip against the dev server. The restart, late-payment, admin-page and cross-device restore paths are covered by automated tests.
+Verified in this environment: `flutter analyze` (clean), `flutter test` (46/46), backend `npm run typecheck` (clean) and `npm test` (43/43), plus live round trips against the dev server: `POST /upi/orders` → `pending` → admin `confirm` → signed `upi` token, and create → forged webhook `401` → signed webhook `200` → claim `unlocked` → backend restart → claim still `unlocked`. The launch-time claim, late-payment, admin-page and cross-device restore paths are covered by automated tests.
 
 Not verified here, because the toolchain is unavailable on this machine: Kotlin compilation and an APK build (no Android SDK), Swift compilation and an iOS build (no Xcode), and any on-device blocking, purchase or restore flow against sandbox stores.
 "# FocusShield" 

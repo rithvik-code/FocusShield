@@ -179,6 +179,24 @@ class _UpiCheckoutScreenState extends ConsumerState<UpiCheckoutScreen>
     }
   }
 
+  Future<void> _openPaymentLink() async {
+    final link = _order?.paymentLink;
+    if (link == null) return;
+    try {
+      final uri = Uri.parse(link);
+      if (await canLaunchUrl(uri)) {
+        await launchUrl(uri, mode: LaunchMode.externalApplication);
+        return;
+      }
+    } catch (_) {
+      // Fall through to the message below.
+    }
+    if (!mounted) return;
+    setState(() => _note =
+        'Could not open the secure checkout here. Open $link in a browser, or pay '
+        '${_order?.payeeVpa} directly with the reference ${_order?.reference}.');
+  }
+
   Future<void> _openUpiApp() async {
     final order = _order;
     if (order == null) return;
@@ -218,6 +236,7 @@ class _UpiCheckoutScreenState extends ConsumerState<UpiCheckoutScreen>
               order: _order!,
               note: _note,
               onOpenUpi: _openUpiApp,
+              onPayOnline: _order?.paymentLink == null ? null : _openPaymentLink,
               onCheck: _checkStatus,
               onNewOrder: _createOrder,
             ),
@@ -234,11 +253,13 @@ class _OrderBlock extends StatelessWidget {
     required this.onOpenUpi,
     required this.onCheck,
     required this.onNewOrder,
+    this.onPayOnline,
   });
 
   final UpiOrder order;
   final String? note;
   final VoidCallback onOpenUpi;
+  final VoidCallback? onPayOnline;
   final VoidCallback onCheck;
   final VoidCallback onNewOrder;
 
@@ -302,6 +323,21 @@ class _OrderBlock extends StatelessWidget {
           value: AppConfig.labelForPaise(order.amountPaise),
         ),
         const SizedBox(height: 20),
+        if (order.paymentLink != null) ...[
+          FilledButton.icon(
+            onPressed: onPayOnline,
+            icon: const Icon(Icons.lock_outline),
+            label: Text(
+                'Pay ${AppConfig.labelForPaise(order.amountPaise)} securely'),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'UPI, cards and netbanking. Confirmed automatically — no waiting.',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodySmall,
+          ),
+          const SizedBox(height: 12),
+        ],
         FilledButton.icon(
           onPressed: onOpenUpi,
           icon: const Icon(Icons.open_in_new),

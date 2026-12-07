@@ -8,6 +8,7 @@ import { buildBlocklistBundle } from "./blocklists.ts";
 import { RateLimiter } from "./rate-limit.ts";
 import { UpiOrders, buildUpiUri, normaliseVpa, UPI_PRODUCT_ID, type UpiOrder } from "./upi.ts";
 import { renderUpiAdminPage } from "./admin_upi_page.ts";
+import { RazorpayClient, verifyWebhookSignature } from "./razorpay.ts";
 import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 
 export interface AppDeps {
@@ -15,6 +16,7 @@ export interface AppDeps {
   store?: Store;
   signer?: EntitlementSigner;
   upiOrders?: UpiOrders;
+  razorpay?: RazorpayClient;
 }
 
 export interface App {
@@ -83,9 +85,35 @@ export function createApp(deps: AppDeps = {}): App {
   // "operator confirmed" cannot lose the unlock.
   const upiOrders = deps.upiOrders ?? new UpiOrders(config.upi.storePath);
 
+  const razorpay =
+    deps.razorpay ??
+    (config.razorpay.enabled
+      ? new RazorpayClient({
+          keyId: config.razorpay.keyId,
+          keySecret: config.razorpay.keySecret,
+        })
+      : null);
+
   const limiter = new RateLimiter(60_000, 60);
   // Restore guesses reference + code; keep that deliberately slow.
   const restoreLimiter = new RateLimiter(10 * 60_000, 10);
+
+  /** Record the entitlement once; webhook and manual confirm share this. */
+  async function ensureUpiEntitlement(order: UpiOrder): Promise<void> {
+    const existing = await store.getEntitlementByOriginalTx("upi", order.reference);
+    if (existing) return;
+    const now = Date.now();
+    await store.upsertEntitlement({
+      id: randomUUID(),
+      platform: "upi",
+      productId: UPI_PRODUCT_ID,
+      originalTransactionId: order.reference,
+      purchaseToken: encryptToken(order.id, config.tokenEncryptionKeyBase64),
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+    });
+  }
 
   /** A paid order always yields the same signed unlock, whoever claims it. */
   function issueUpiUnlock(order: UpiOrder, cors: Record<string, string>): Response {
@@ -348,6 +376,27 @@ export function createApp(deps: AppDeps = {}): App {
           config.upi.amountPaise,
           config.upi.orderTtlMs
         );
+
+        // Optional hosted checkout. A Razorpay outage must never stop a buyer
+        // from paying the VPA directly, so a failure only omits the link.
+        let paymentLink: string | null = null;
+        let paymentLinkId: string | null = null;
+        if (razorpay) {
+          try {
+            const link = await razorpay.createPaymentLink({
+              orderId: order.id,
+              reference: order.reference,
+              amountPaise: order.amountPaise,
+              description: `FocusShield Lifetime · ${order.reference}`,
+            });
+            paymentLink = link.shortUrl;
+            paymentLinkId = link.id;
+          } catch {
+            paymentLink = null;
+            paymentLinkId = null;
+          }
+        }
+
         return json(
           {
             ...upiOrders.view(order),
@@ -364,8 +413,91 @@ export function createApp(deps: AppDeps = {}): App {
             // Shown once. Stored server-side only as a hash; together with the
             // reference it restores the unlock after a reinstall.
             recoveryCode,
+            // Present only when Razorpay is configured; the app then offers a
+            // hosted checkout instead of (or alongside) the UPI QR.
+            paymentLink,
+            ...(paymentLinkId ? { paymentLinkId } : {}),
           },
           201,
+          cors
+        );
+      }
+
+      // Razorpay webhook: the automatic confirmation path.
+      // Verifies the HMAC over the raw body, then reuses the same paid state +
+      // entitlement the operator console produces. Pending is never enough.
+      if (url.pathname === "/webhooks/razorpay" && req.method === "POST") {
+        if (!config.razorpay.webhookSecret) {
+          return json({ error: "razorpay webhook disabled" }, 503, cors);
+        }
+
+        const raw = await req.text();
+        const signature = req.headers.get("x-razorpay-signature") ?? "";
+        if (!verifyWebhookSignature(raw, signature, config.razorpay.webhookSecret)) {
+          return json({ error: "invalid signature" }, 401, cors);
+        }
+
+        let body: Record<string, unknown>;
+        try {
+          body = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          return json({ error: "invalid json" }, 400, cors);
+        }
+
+        const event = String(body["event"] ?? "");
+        if (!["payment_link.paid", "payment.captured", "order.paid"].includes(event)) {
+          return json({ ok: true, ignored: event || "unknown event" }, 200, cors);
+        }
+
+        const payload = (body["payload"] ?? {}) as Record<string, unknown>;
+        const linkEntity = ((payload["payment_link"] ?? {}) as Record<string, unknown>)[
+          "entity"
+        ] as Record<string, unknown> | undefined;
+        const paymentEntity = ((payload["payment"] ?? {}) as Record<string, unknown>)[
+          "entity"
+        ] as Record<string, unknown> | undefined;
+        const notes = ({
+          ...((linkEntity?.["notes"] ?? {}) as Record<string, unknown>),
+          ...((paymentEntity?.["notes"] ?? {}) as Record<string, unknown>),
+        });
+
+        const lookupId = String(notes["orderId"] ?? "");
+        const lookupReference = String(
+          notes["reference"] ?? linkEntity?.["reference_id"] ?? ""
+        );
+        const order =
+          (lookupId ? upiOrders.find(lookupId) : null) ??
+          (lookupReference ? upiOrders.findByReference(lookupReference) : null);
+
+        // Not one of our orders (or a replay from another environment): accept
+        // the event so Razorpay stops retrying, but grant nothing.
+        if (!order) return json({ ok: true, ignored: "unknown order" }, 200, cors);
+
+        // Never unlock on a partial/mismatched amount.
+        const paidAmount = Number(
+          paymentEntity?.["amount"] ?? linkEntity?.["amount"] ?? order.amountPaise
+        );
+        if (paidAmount !== order.amountPaise) {
+          return json(
+            { ok: true, ignored: "amount mismatch", expected: order.amountPaise },
+            200,
+            cors
+          );
+        }
+
+        const result = upiOrders.markPaid(order.id, { allowExpired: true });
+        if (!result.ok || !result.order) {
+          return json({ error: result.reason ?? "could not mark paid" }, 500, cors);
+        }
+        await ensureUpiEntitlement(result.order);
+        return json(
+          {
+            ok: true,
+            orderId: result.order.id,
+            reference: result.order.reference,
+            status: "paid",
+          },
+          200,
           cors
         );
       }
@@ -437,20 +569,7 @@ export function createApp(deps: AppDeps = {}): App {
           );
         }
 
-        const existing = await store.getEntitlementByOriginalTx("upi", result.order.reference);
-        if (!existing) {
-          const now = Date.now();
-          await store.upsertEntitlement({
-            id: randomUUID(),
-            platform: "upi",
-            productId: UPI_PRODUCT_ID,
-            originalTransactionId: result.order.reference,
-            purchaseToken: encryptToken(result.order.id, config.tokenEncryptionKeyBase64),
-            status: "active",
-            createdAt: now,
-            updatedAt: now,
-          });
-        }
+        await ensureUpiEntitlement(result.order);
         return json({ ok: true, ...upiOrders.view(result.order) }, 200, cors);
       }
 
