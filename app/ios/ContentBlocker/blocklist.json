@@ -1,0 +1,26 @@
+[
+  {
+    "trigger": { "url-filter": ".*doubleclick\\.net.*" },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": { "url-filter": ".*googlesyndication\\.com.*" },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": { "url-filter": ".*googleadservices\\.com.*" },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": { "url-filter": ".*amazon-adsystem\\.com.*" },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": { "url-filter": ".*outbrain\\.com.*" },
+    "action": { "type": "block" }
+  },
+  {
+    "trigger": { "url-filter": ".*taboola\\.com.*" },
+    "action": { "type": "block" }
+  }
+]

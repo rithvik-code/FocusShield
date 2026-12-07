@@ -1,0 +1,16 @@
+# FocusShield base blocklist (host suffix patterns). One per line.
+doubleclick.net
+googlesyndication.com
+googleadservices.com
+amazon-adsystem.com
+facebook.com
+ads.twitter.com
+outbrain.com
+taboola.com
+criteo.com
+pubmatic.com
+rubiconproject.com
+openx.net
+adnxs.com
+casalemedia.com
+smartadserver.com
