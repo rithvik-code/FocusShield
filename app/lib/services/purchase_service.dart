@@ -6,8 +6,8 @@ import 'package:in_app_purchase/in_app_purchase.dart';
 import '../core/config.dart';
 import 'entitlement_service.dart';
 
-/// Where the one-time checkout currently stands. The UI renders this state
-/// instead of guessing, so a failure is always visible to the user.
+/// Where the one-time checkout stands. The UI renders this instead of guessing,
+/// so a failure is always visible.
 enum PurchasePhase {
   idle,
   loading,
@@ -29,19 +29,33 @@ class PurchaseState {
 
   bool get busy =>
       phase == PurchasePhase.loading || phase == PurchasePhase.processing;
+  bool get unlocked => phase == PurchasePhase.success;
 }
 
 /// Wraps `in_app_purchase` and routes successful purchases through backend
 /// verification + entitlement activation.
 ///
-/// Every store call is guarded: a missing plugin (web/desktop), a missing
-/// product or a store error always lands in [state], never in a silent failure.
+/// Every store call is guarded: a missing plugin (web/desktop), a product that
+/// is not on sale, or a store error always lands in [state], never in a silent
+/// failure. The service never unlocks anything itself — only a backend-signed
+/// token does that.
 class PurchaseService {
   PurchaseService({
     required this.entitlement,
     required this.backendVerify,
     this.onEntitlementActivated,
   });
+
+  static const unavailableMessage =
+      'Purchases only work in the Play Store / App Store build. A browser or a '
+      'sideloaded APK has no store to charge, so nothing can be bought here.';
+
+  static const productMissingMessage =
+      'focusshield_unlock is not on sale yet. Create it as a one-time product '
+      '(Play Console → Monetise → Products → In-app products, or App Store '
+      'Connect), then try again.';
+
+  static const successMessage = 'Unlocked. Thank you!';
 
   final EntitlementService entitlement;
 
@@ -53,22 +67,12 @@ class PurchaseService {
     String? originalTransactionId,
   }) backendVerify;
 
-  /// Invoked once a verified purchase has unlocked the app, so the
-  /// entitlement provider can be refreshed immediately.
+  /// Called once a verified purchase has unlocked the app.
   final VoidCallback? onEntitlementActivated;
 
-  static const _unavailableMessage =
-      'Purchases only work in the Play Store / App Store build. A browser or a '
-      'sideloaded APK has no store to charge, so nothing can be bought here.';
-
-  static const _productMissingMessage =
-      'focusshield_unlock is not on sale yet. Create it as a one-time product '
-      '(Play Console → Monetise → Products → In-app products, or App Store '
-      'Connect), then try again.';
-
-  // The store plugin has no web implementation, so accessing the instance
+  // The store plugin has no web implementation, so touching the instance
   // outside a mobile build throws. Resolve it lazily and treat that as
-  // "store unavailable" instead of crashing the screen.
+  // "no store" rather than crashing the screen.
   InAppPurchase? _iapCache;
   bool _iapMissing = false;
 
@@ -89,11 +93,10 @@ class PurchaseService {
       ValueNotifier(const PurchaseState(PurchasePhase.idle));
 
   StreamSubscription<List<PurchaseDetails>>? _sub;
-  List<ProductDetails> products = const [];
+  ProductDetails? _product;
   bool available = false;
   bool _initialized = false;
   bool _disposed = false;
-  ProductDetails? _product;
 
   ProductDetails? get product => _product;
 
@@ -102,56 +105,64 @@ class PurchaseService {
     state.value = PurchaseState(phase, message: message);
   }
 
-  /// Loads the store connection and the product. Safe to call repeatedly.
-  Future<void> init({bool force = false}) async {
-    if (_initialized && !force) return;
+  void _unavailable() {
+    available = false;
+    _set(PurchasePhase.unavailable, unavailableMessage);
+  }
+
+  /// Connects to the store and loads the product. Safe to call repeatedly.
+  Future<void> init() async {
+    if (_initialized) return;
     _initialized = true;
+    await _load();
+  }
+
+  Future<void> _load() async {
     _set(PurchasePhase.loading, 'Opening the store…');
 
+    final iap = _iap;
+    if (iap == null) {
+      _unavailable();
+      return;
+    }
+
     try {
-      final iap = _iap;
-      if (iap == null) {
-        available = false;
-        _set(PurchasePhase.unavailable, _unavailableMessage);
-        return;
-      }
+      available = await iap.isAvailable();
+    } catch (e) {
+      debugPrint('isAvailable failed: $e');
+      available = false;
+    }
+    if (!available) {
+      _unavailable();
+      return;
+    }
 
-      try {
-        available = await iap.isAvailable();
-      } catch (e) {
-        debugPrint('isAvailable failed: $e');
-        available = false;
-      }
-      if (!available) {
-        _set(PurchasePhase.unavailable, _unavailableMessage);
-        return;
-      }
-
+    try {
       _sub ??= iap.purchaseStream.listen(
         _onPurchases,
         onDone: () => _sub?.cancel(),
         onError: (Object e) => _set(PurchasePhase.error, 'Store error: $e'),
       );
-
-      final resp = await iap.queryProductDetails({AppConfig.productId});
-      products = resp.productDetails;
-      _product = products.isEmpty ? null : products.first;
-      if (_product == null) {
-        _set(PurchasePhase.productMissing, _productMissingMessage);
-        return;
-      }
-      _set(PurchasePhase.idle);
+      final details = await iap.queryProductDetails({AppConfig.productId});
+      _product =
+          details.productDetails.isEmpty ? null : details.productDetails.first;
     } catch (e) {
+      // Missing plugin, network failure or a malformed store response.
       debugPrint('purchase init failed: $e');
-      available = false;
-      _set(PurchasePhase.unavailable, _unavailableMessage);
+      _unavailable();
       return;
     }
 
-    // Recover any purchase made on another device / an interrupted session.
-    // A failure here must not block buying, so it is reported separately.
+    if (_product == null) {
+      _set(PurchasePhase.productMissing, productMissingMessage);
+      return;
+    }
+
+    _set(PurchasePhase.idle);
+    // Recover a purchase made on another device. A failure here must not block
+    // buying, so it is not surfaced as a checkout error.
     try {
-      await _iap?.restorePurchases();
+      await iap.restorePurchases();
     } catch (e) {
       debugPrint('restore on init failed: $e');
     }
@@ -161,17 +172,15 @@ class PurchaseService {
     await init();
 
     final iap = _iap;
-    if (!available || iap == null) {
-      _set(PurchasePhase.unavailable, _unavailableMessage);
+    if (iap == null || !available) {
+      _unavailable();
       return;
     }
     if (_product == null) {
-      // The product list may have been empty on the first attempt; retry once.
-      await init(force: true);
-      if (_product == null) {
-        _set(PurchasePhase.productMissing, _productMissingMessage);
-        return;
-      }
+      // The product may not have loaded on the first attempt; retry once and
+      // let _load report what is wrong.
+      await _load();
+      if (_product == null) return;
     }
 
     _set(PurchasePhase.processing, 'Confirm the purchase in the store…');
@@ -188,8 +197,8 @@ class PurchaseService {
   Future<void> restore() async {
     await init();
     final iap = _iap;
-    if (!available || iap == null) {
-      _set(PurchasePhase.unavailable, _unavailableMessage);
+    if (iap == null || !available) {
+      _unavailable();
       return;
     }
     _set(PurchasePhase.processing, 'Checking your store account…');
@@ -204,11 +213,13 @@ class PurchaseService {
     for (final p in purchases) {
       switch (p.status) {
         case PurchaseStatus.pending:
-          // Ask-to-Buy / pending approval: keep the UI honest, change nothing.
-          _set(PurchasePhase.pending, 'Waiting for the store to approve this purchase…');
+          // Ask-to-Buy / pending approval: change nothing, explain it.
+          _set(PurchasePhase.pending,
+              'Waiting for the store to approve this purchase…');
           break;
         case PurchaseStatus.error:
-          _set(PurchasePhase.error, p.error?.message ?? 'The store reported an error.');
+          _set(PurchasePhase.error,
+              p.error?.message ?? 'The store reported an error.');
           break;
         case PurchaseStatus.purchased:
         case PurchaseStatus.restored:
@@ -227,8 +238,8 @@ class PurchaseService {
   Future<void> _verifyAndActivate(PurchaseDetails p) async {
     final platform =
         defaultTargetPlatform == TargetPlatform.iOS ? 'ios' : 'android';
-    // Android: purchaseID is the order id; verification uses the purchase token
-    // from serverVerificationData. iOS: serverVerificationData is the JWS receipt.
+    // Android: purchaseID is the order id; verification uses the token from
+    // serverVerificationData. iOS: serverVerificationData is the JWS receipt.
     final token = p.verificationData.serverVerificationData.isNotEmpty
         ? p.verificationData.serverVerificationData
         : p.purchaseID ?? '';
@@ -255,12 +266,11 @@ class PurchaseService {
             (res['originalTransactionId'] ?? originalTx) as String?,
       );
       onEntitlementActivated?.call();
-      _set(PurchasePhase.success, 'Unlocked. Thank you!');
+      _set(PurchasePhase.success, successMessage);
       return;
     }
 
     if (res == null) {
-      // Payment may well have succeeded; the backend was unreachable.
       _set(
         PurchasePhase.error,
         'The payment went through but verification could not be reached. '

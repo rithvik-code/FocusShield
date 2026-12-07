@@ -4,7 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../core/theme.dart';
 import '../providers/providers.dart';
-import '../services/purchase_service.dart';
+import '../widgets/checkout_panel.dart';
 
 class PaywallScreen extends ConsumerStatefulWidget {
   const PaywallScreen({super.key});
@@ -17,12 +17,8 @@ class _PaywallScreenState extends ConsumerState<PaywallScreen> {
   @override
   void initState() {
     super.initState();
-    // Fire and forget: the result is rendered from PurchaseService.state.
+    // Fire and forget: the panel renders whatever state this lands in.
     ref.read(purchaseServiceProvider).init();
-  }
-
-  Future<void> _buy() async {
-    await ref.read(purchaseServiceProvider).buy();
   }
 
   @override
@@ -35,8 +31,6 @@ class _PaywallScreenState extends ConsumerState<PaywallScreen> {
       'Export & cross-device restore',
       'Ad-free experience',
     ];
-    final service = ref.watch(purchaseServiceProvider);
-
     return Scaffold(
       appBar: AppBar(title: const Text('Unlock FocusShield')),
       body: ListView(
@@ -58,54 +52,10 @@ class _PaywallScreenState extends ConsumerState<PaywallScreen> {
                 ),
               )),
           const SizedBox(height: 32),
-          ValueListenableBuilder<PurchaseState>(
-            valueListenable: service.state,
-            builder: (context, purchase, _) {
-              final busy = purchase.busy;
-              final succeeded = purchase.phase == PurchasePhase.success;
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  FilledButton(
-                    onPressed: busy || succeeded ? null : _buy,
-                    child: busy
-                        ? const SizedBox(
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : Text(service.product == null
-                            ? 'Buy (one-time)'
-                            : 'Buy for ${service.product!.price}'),
-                  ),
-                  const SizedBox(height: 8),
-                  if (purchase.message != null)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        purchase.message!,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                              color: succeeded
-                                  ? AppTheme.accent
-                                  : Theme.of(context).colorScheme.error,
-                            ),
-                      ),
-                    ),
-                  if (succeeded) ...[
-                    const SizedBox(height: 4),
-                    FilledButton(
-                      onPressed: () => context.go('/home'),
-                      child: const Text('Continue'),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  OutlinedButton(
-                    onPressed: busy ? null : () => context.go('/restore'),
-                    child: const Text('Restore purchase'),
-                  ),
-                ],
-              );
-            },
+          CheckoutPanel(
+            service: ref.watch(purchaseServiceProvider),
+            onContinue: () => context.go('/home'),
+            onRestore: () => context.go('/restore'),
           ),
         ],
       ),

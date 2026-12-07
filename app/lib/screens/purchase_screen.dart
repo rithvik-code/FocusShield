@@ -4,9 +4,10 @@ import 'package:go_router/go_router.dart';
 
 import '../providers/providers.dart';
 import '../services/purchase_service.dart';
+import '../widgets/checkout_panel.dart';
 
-/// Checkout screen (route `/purchase`). Starts the store purchase on entry and
-/// shows its real progress, so an error is never a silent spinner.
+/// Checkout route (`/purchase`). Starts the store purchase on entry and shows
+/// its real state through the shared panel.
 class PurchaseScreen extends ConsumerStatefulWidget {
   const PurchaseScreen({super.key});
 
@@ -25,6 +26,8 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
     final service = ref.read(purchaseServiceProvider);
     await service.init();
     if (!mounted) return;
+    // Only start a purchase when there is nothing to report (e.g. not when the
+    // store is unavailable or a purchase is already in flight).
     if (service.state.value.phase == PurchasePhase.idle) {
       await service.buy();
     }
@@ -32,52 +35,24 @@ class _PurchaseScreenState extends ConsumerState<PurchaseScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final service = ref.watch(purchaseServiceProvider);
     return Scaffold(
       appBar: AppBar(title: const Text('Purchase')),
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: ValueListenableBuilder<PurchaseState>(
-            valueListenable: service.state,
-            builder: (context, purchase, _) {
-              final succeeded = purchase.phase == PurchasePhase.success;
-              final busy = purchase.busy;
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (busy) const CircularProgressIndicator(),
-                  if (succeeded)
-                    const Icon(Icons.check_circle, size: 56, color: Colors.green),
-                  if (!busy && !succeeded)
-                    const Icon(Icons.info_outline, size: 56),
-                  const SizedBox(height: 16),
-                  Text(
-                    purchase.message ??
-                        (busy ? 'Processing your purchase…' : 'Ready to buy.'),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 24),
-                  if (busy)
-                    const SizedBox.shrink()
-                  else if (succeeded)
-                    FilledButton(
-                      onPressed: () => context.go('/home'),
-                      child: const Text('Continue'),
-                    )
-                  else ...[
-                    FilledButton(onPressed: _start, child: const Text('Try again')),
-                    const SizedBox(height: 8),
-                    OutlinedButton(
-                      onPressed: () => context.go('/paywall'),
-                      child: const Text('Back to unlock'),
-                    ),
-                  ],
-                ],
-              );
-            },
+      body: ListView(
+        padding: const EdgeInsets.all(24),
+        children: [
+          Text('Checkout', style: Theme.of(context).textTheme.headlineSmall),
+          const SizedBox(height: 8),
+          Text(
+            'The store confirms the payment, then the unlock is verified before it activates.',
+            style: Theme.of(context).textTheme.bodyMedium,
           ),
-        ),
+          const SizedBox(height: 24),
+          CheckoutPanel(
+            service: ref.watch(purchaseServiceProvider),
+            onContinue: () => context.go('/home'),
+            onRestore: () => context.go('/restore'),
+          ),
+        ],
       ),
     );
   }
