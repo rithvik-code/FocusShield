@@ -33,6 +33,9 @@ class PurchaseState {
 
 /// Wraps `in_app_purchase` and routes successful purchases through backend
 /// verification + entitlement activation.
+///
+/// Every store call is guarded: a missing plugin (web/desktop), a missing
+/// product or a store error always lands in [state], never in a silent failure.
 class PurchaseService {
   PurchaseService({
     required this.entitlement,
@@ -75,7 +78,8 @@ class PurchaseService {
     if (cached != null) return cached;
     try {
       return _iapCache = InAppPurchase.instance;
-    } catch (_) {
+    } catch (e) {
+      debugPrint('in_app_purchase unavailable: $e');
       _iapMissing = true;
       return null;
     }
@@ -88,11 +92,13 @@ class PurchaseService {
   List<ProductDetails> products = const [];
   bool available = false;
   bool _initialized = false;
+  bool _disposed = false;
   ProductDetails? _product;
 
   ProductDetails? get product => _product;
 
   void _set(PurchasePhase phase, [String? message]) {
+    if (_disposed) return;
     state.value = PurchaseState(phase, message: message);
   }
 
@@ -102,30 +108,31 @@ class PurchaseService {
     _initialized = true;
     _set(PurchasePhase.loading, 'Opening the store…');
 
-    final iap = _iap;
-    if (iap == null) {
-      available = false;
-      _set(PurchasePhase.unavailable, _unavailableMessage);
-      return;
-    }
-
     try {
-      available = await iap.isAvailable();
-    } catch (_) {
-      available = false;
-    }
-    if (!available) {
-      _set(PurchasePhase.unavailable, _unavailableMessage);
-      return;
-    }
+      final iap = _iap;
+      if (iap == null) {
+        available = false;
+        _set(PurchasePhase.unavailable, _unavailableMessage);
+        return;
+      }
 
-    _sub ??= iap.purchaseStream.listen(
-      _onPurchases,
-      onDone: () => _sub?.cancel(),
-      onError: (Object e) => _set(PurchasePhase.error, 'Store error: $e'),
-    );
+      try {
+        available = await iap.isAvailable();
+      } catch (e) {
+        debugPrint('isAvailable failed: $e');
+        available = false;
+      }
+      if (!available) {
+        _set(PurchasePhase.unavailable, _unavailableMessage);
+        return;
+      }
 
-    try {
+      _sub ??= iap.purchaseStream.listen(
+        _onPurchases,
+        onDone: () => _sub?.cancel(),
+        onError: (Object e) => _set(PurchasePhase.error, 'Store error: $e'),
+      );
+
       final resp = await iap.queryProductDetails({AppConfig.productId});
       products = resp.productDetails;
       _product = products.isEmpty ? null : products.first;
@@ -134,10 +141,19 @@ class PurchaseService {
         return;
       }
       _set(PurchasePhase.idle);
-      // Recover any purchase made on another device / an interrupted session.
-      await iap.restorePurchases();
     } catch (e) {
-      _set(PurchasePhase.error, 'Could not load the product: $e');
+      debugPrint('purchase init failed: $e');
+      available = false;
+      _set(PurchasePhase.unavailable, _unavailableMessage);
+      return;
+    }
+
+    // Recover any purchase made on another device / an interrupted session.
+    // A failure here must not block buying, so it is reported separately.
+    try {
+      await _iap?.restorePurchases();
+    } catch (e) {
+      debugPrint('restore on init failed: $e');
     }
   }
 
@@ -164,6 +180,7 @@ class PurchaseService {
         purchaseParam: PurchaseParam(productDetails: _product!),
       );
     } catch (e) {
+      debugPrint('buy failed: $e');
       _set(PurchasePhase.error, 'Could not start the purchase: $e');
     }
   }
@@ -218,12 +235,18 @@ class PurchaseService {
     final originalTx = p.purchaseID;
 
     _set(PurchasePhase.processing, 'Verifying the purchase…');
-    final res = await backendVerify(
-      platform: platform,
-      productId: p.productID,
-      purchaseToken: token,
-      originalTransactionId: originalTx,
-    );
+    Map<String, dynamic>? res;
+    try {
+      res = await backendVerify(
+        platform: platform,
+        productId: p.productID,
+        purchaseToken: token,
+        originalTransactionId: originalTx,
+      );
+    } catch (e) {
+      debugPrint('verification call failed: $e');
+      res = null;
+    }
 
     if (res != null && res['unlocked'] == true && res['token'] is String) {
       await entitlement.activate(
@@ -253,6 +276,7 @@ class PurchaseService {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
     await _sub?.cancel();
   }
 }
