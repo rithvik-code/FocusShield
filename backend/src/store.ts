@@ -3,7 +3,7 @@
 // FileStore (single-node persistence), and (intended) a Postgres adapter
 // using sql/schema.sql.
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { dirname } from "node:path";
 import type { EntitlementRecord, Platform } from "./entitlement.ts";
 
@@ -73,9 +73,12 @@ export class FileStore implements Store {
     }
   }
 
+  /** Temp file + rename, so a crash mid-write cannot truncate entitlements. */
   private persist(): void {
     mkdirSync(dirname(this.path), { recursive: true });
-    writeFileSync(this.path, JSON.stringify(this.data, null, 2), "utf8");
+    const tmp = `${this.path}.tmp`;
+    writeFileSync(tmp, JSON.stringify(this.data, null, 2), "utf8");
+    renameSync(tmp, this.path);
   }
 
   async getEntitlement(id: string): Promise<EntitlementRecord | null> {

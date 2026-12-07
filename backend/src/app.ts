@@ -1,17 +1,20 @@
 import { loadConfig, type AppConfig } from "./config.ts";
 import { EntitlementSigner } from "./entitlement.ts";
-import { MemoryStore, FileStore, type Store } from "./store.ts";
+import { FileStore, type Store } from "./store.ts";
 import { encryptToken, decryptToken } from "./crypto-utils.ts";
 import { verifyGooglePurchase, acknowledgeGooglePurchase } from "./verify/google.ts";
 import { verifyAppleTransaction } from "./verify/apple.ts";
 import { buildBlocklistBundle } from "./blocklists.ts";
 import { RateLimiter } from "./rate-limit.ts";
+import { UpiOrders, buildUpiUri, normaliseVpa, UPI_PRODUCT_ID, type UpiOrder } from "./upi.ts";
+import { renderUpiAdminPage } from "./admin_upi_page.ts";
 import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
 
 export interface AppDeps {
   config?: AppConfig;
   store?: Store;
   signer?: EntitlementSigner;
+  upiOrders?: UpiOrders;
 }
 
 export interface App {
@@ -19,6 +22,7 @@ export interface App {
   config: AppConfig;
   store: Store;
   signer: EntitlementSigner;
+  upiOrders: UpiOrders;
 }
 
 function json(data: unknown, status = 200, headers: Record<string, string> = {}): Response {
@@ -63,12 +67,10 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 
 export function createApp(deps: AppDeps = {}): App {
   const config = deps.config ?? loadConfig();
-  const store =
-    deps.store ??
-    (config.databaseUrl
-      ? // Postgres adapter not implemented in this build; fall back to file store.
-        new FileStore("./data/store.json")
-      : new MemoryStore());
+  // Entitlements are money: always on disk, never only in memory. The Postgres
+  // adapter is not implemented in this build, so the file store is the durable
+  // backend regardless of whether DATABASE_URL is set.
+  const store = deps.store ?? new FileStore(config.storePath);
   const signer =
     deps.signer ??
     new EntitlementSigner(
@@ -77,7 +79,35 @@ export function createApp(deps: AppDeps = {}): App {
       config.entitlement.keyId
     );
 
+  // Pending orders are persisted too, so a restart between "buyer paid" and
+  // "operator confirmed" cannot lose the unlock.
+  const upiOrders = deps.upiOrders ?? new UpiOrders(config.upi.storePath);
+
   const limiter = new RateLimiter(60_000, 60);
+  // Restore guesses reference + code; keep that deliberately slow.
+  const restoreLimiter = new RateLimiter(10 * 60_000, 10);
+
+  /** A paid order always yields the same signed unlock, whoever claims it. */
+  function issueUpiUnlock(order: UpiOrder, cors: Record<string, string>): Response {
+    const issued = signer.issue({
+      platform: "upi",
+      productId: UPI_PRODUCT_ID,
+      originalTransactionId: order.reference,
+      purchaseToken: order.id,
+    });
+    return json(
+      {
+        ...upiOrders.view(order),
+        unlocked: true,
+        productId: UPI_PRODUCT_ID,
+        token: issued.token,
+        payload: issued.payload,
+        originalTransactionId: order.reference,
+      },
+      200,
+      cors
+    );
+  }
 
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -308,6 +338,175 @@ export function createApp(deps: AppDeps = {}): App {
         return json({ entitlements: recs.map((r) => ({ ...r, purchaseToken: "[redacted]" })) }, 200, cors);
       }
 
+      // --- Direct-UPI checkout (NON-PLAY distribution) -------------------
+      if (url.pathname === "/upi/orders" && req.method === "POST") {
+        if (!config.upi.enabled) return json({ error: "upi checkout disabled" }, 503, cors);
+
+        // Amount and payee are server-side only: a caller cannot choose what
+        // it pays or where the money goes.
+        const { order, claimToken, recoveryCode } = upiOrders.create(
+          config.upi.amountPaise,
+          config.upi.orderTtlMs
+        );
+        return json(
+          {
+            ...upiOrders.view(order),
+            payeeVpa: normaliseVpa(config.upi.payeeVpa),
+            payeeName: config.upi.payeeName,
+            upiUri: buildUpiUri({
+              payeeVpa: config.upi.payeeVpa,
+              payeeName: config.upi.payeeName,
+              amountPaise: order.amountPaise,
+              reference: order.reference,
+            }),
+            // Handed to this buyer only; required to read the order later.
+            claimToken,
+            // Shown once. Stored server-side only as a hash; together with the
+            // reference it restores the unlock after a reinstall.
+            recoveryCode,
+          },
+          201,
+          cors
+        );
+      }
+
+      // Operator view: which orders are waiting for money? Admin-only.
+      if (url.pathname === "/upi/orders" && req.method === "GET") {
+        if (!config.adminApiKey) return json({ error: "admin api disabled" }, 503, cors);
+        if (!isAdminRequest(req, config)) return json({ error: "unauthorized" }, 401, cors);
+        const requested = url.searchParams.get("status");
+        const status =
+          requested === "paid" || requested === "expired" || requested === "all"
+            ? requested
+            : "pending";
+        const orders = upiOrders.list(status).map((order) => upiOrders.view(order));
+        return json({ orders }, 200, cors);
+      }
+
+      // Operator console: a real page instead of curl. The page itself holds no
+      // secret; every action still goes through the admin-gated API above.
+      if (url.pathname === "/admin/upi" && req.method === "GET") {
+        return new Response(
+          renderUpiAdminPage({
+            pricePaise: config.upi.amountPaise,
+            payeeVpa: config.upi.payeeVpa,
+            payeeName: config.upi.payeeName,
+            upiEnabled: config.upi.enabled,
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "cache-control": "no-store",
+              "x-frame-options": "DENY",
+              "referrer-policy": "no-referrer",
+              "content-security-policy":
+                "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'none'; base-uri 'none'",
+            },
+          }
+        );
+      }
+
+      const orderMatch = /^\/upi\/orders\/([^/]+)$/.exec(url.pathname);
+      const confirmMatch = /^\/upi\/orders\/([^/]+)\/confirm$/.exec(url.pathname);
+
+      // Operator confirmation. Only this marks an order paid.
+      if (confirmMatch && req.method === "POST") {
+        if (!config.adminApiKey) return json({ error: "admin api disabled" }, 503, cors);
+        if (!isAdminRequest(req, config)) return json({ error: "unauthorized" }, 401, cors);
+
+        // Accept the order id or the FS- reference printed in the UPI note.
+        const key = confirmMatch[1]!;
+        const target = upiOrders.find(key);
+        if (!target) return json({ error: "not found" }, 404, cors);
+
+        // `allowExpired` covers money that arrived just after the TTL. The
+        // operator has seen the credit; refusing would take payment and give
+        // nothing, so this is an explicit, audited opt-in.
+        const allowExpired =
+          url.searchParams.get("allowExpired") === "1" ||
+          url.searchParams.get("allowExpired") === "true";
+
+        const result = upiOrders.markPaid(target.id, { allowExpired });
+        if (!result.order) return json({ error: "not found" }, 404, cors);
+        if (!result.ok) {
+          return json(
+            { error: result.reason ?? "not payable", ...upiOrders.view(result.order) },
+            409,
+            cors
+          );
+        }
+
+        const existing = await store.getEntitlementByOriginalTx("upi", result.order.reference);
+        if (!existing) {
+          const now = Date.now();
+          await store.upsertEntitlement({
+            id: randomUUID(),
+            platform: "upi",
+            productId: UPI_PRODUCT_ID,
+            originalTransactionId: result.order.reference,
+            purchaseToken: encryptToken(result.order.id, config.tokenEncryptionKeyBase64),
+            status: "active",
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
+        return json({ ok: true, ...upiOrders.view(result.order) }, 200, cors);
+      }
+
+      // Buyer polls their own order with the claim secret. A paid order yields
+      // the signed unlock; a pending one yields nothing usable.
+      if (orderMatch && req.method === "GET") {
+        const order = upiOrders.get(orderMatch[1]!);
+        if (!order) return json({ error: "not found" }, 404, cors);
+
+        const claim = url.searchParams.get("claim") ?? "";
+        if (!claim || !upiOrders.claimMatches(order, claim)) {
+          return json({ error: "forbidden" }, 403, cors);
+        }
+
+        if (order.status !== "paid") {
+          return json(upiOrders.view(order), 200, cors);
+        }
+
+        return issueUpiUnlock(order, cors);
+      }
+
+      // Cross-device restore for a reinstall: reference + printed recovery code.
+      // This observes the same rule as every other path — a pending order yields
+      // no token, because only the operator can mark it paid.
+      if (url.pathname === "/upi/restore" && req.method === "POST") {
+        const gate = restoreLimiter.check(`restore:${ip}`);
+        if (!gate.allowed) {
+          return json(
+            { error: "too many attempts" },
+            429,
+            { ...cors, "retry-after": String(Math.ceil((gate.resetAt - Date.now()) / 1000)) }
+          );
+        }
+
+        const body = await readJson(req);
+        const reference = String(body["reference"] ?? "").trim();
+        const recoveryCode = String(body["recoveryCode"] ?? "");
+        if (!reference || !recoveryCode) {
+          return json({ error: "missing reference or recoveryCode" }, 400, cors);
+        }
+
+        const order = upiOrders.findByReference(reference);
+        // One generic answer for "no such order" and "wrong code": never help
+        // someone enumerate references.
+        if (!order || !upiOrders.recoveryMatches(order, recoveryCode)) {
+          return json({ error: "invalid reference or recovery code" }, 403, cors);
+        }
+
+        if (order.status === "paid") return issueUpiUnlock(order, cors);
+        return json(
+          { ...upiOrders.view(order), unlocked: false, status: order.status },
+          200,
+          cors
+        );
+      }
+
       // Blocklist bundle
       if (url.pathname === "/blocklist" && req.method === "GET") {
         const bundle = buildBlocklistBundle(signer);
@@ -332,5 +531,5 @@ export function createApp(deps: AppDeps = {}): App {
     }
   }
 
-  return { handle, config, store, signer };
+  return { handle, config, store, signer, upiOrders };
 }

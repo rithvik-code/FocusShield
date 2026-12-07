@@ -7,6 +7,7 @@ import '../services/blocklist_service.dart';
 import '../services/entitlement_service.dart';
 import '../services/hosts_matcher.dart';
 import '../services/purchase_service.dart';
+import '../services/upi_order_store.dart';
 
 final appDatabaseProvider = Provider<AppDatabase>((ref) => AppDatabase.instance);
 
@@ -38,6 +39,14 @@ final purchaseServiceProvider = Provider<PurchaseService>((ref) {
       return api.verifyApple(productId: productId, purchaseToken: purchaseToken, originalTransactionId: originalTransactionId);
     },
   );
+});
+
+/// The buyer's saved direct-UPI order, kept in secure storage so it survives an
+/// app restart. Null when there is nothing pending.
+final upiOrderStoreProvider = Provider<UpiOrderStore>((ref) => UpiOrderStore());
+
+final pendingUpiOrderProvider = FutureProvider<UpiOrder?>((ref) {
+  return ref.read(upiOrderStoreProvider).load();
 });
 
 /// Async notifier for unlocked state.

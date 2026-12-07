@@ -8,6 +8,7 @@ import '../screens/stats_screen.dart';
 import '../screens/settings_screen.dart';
 import '../screens/paywall_screen.dart';
 import '../screens/purchase_screen.dart';
+import '../screens/upi_checkout_screen.dart';
 import '../screens/restore_screen.dart';
 import '../screens/privacy_screen.dart';
 import '../screens/terms_screen.dart';
@@ -29,6 +30,7 @@ class AppRouter {
       GoRoute(path: '/settings', builder: (_, __) => const SettingsScreen()),
       GoRoute(path: '/paywall', builder: (_, __) => const PaywallScreen()),
       GoRoute(path: '/purchase', builder: (_, __) => const PurchaseScreen()),
+      GoRoute(path: '/upi-checkout', builder: (_, __) => const UpiCheckoutScreen()),
       GoRoute(path: '/restore', builder: (_, __) => const RestoreScreen()),
       GoRoute(path: '/privacy', builder: (_, __) => const PrivacyScreen()),
       GoRoute(path: '/terms', builder: (_, __) => const TermsScreen()),

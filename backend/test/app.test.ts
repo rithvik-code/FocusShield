@@ -3,9 +3,15 @@ import assert from "node:assert/strict";
 import { createApp } from "../src/app.ts";
 import { encryptToken } from "../src/crypto-utils.ts";
 import { loadConfig } from "../src/config.ts";
+import { MemoryStore } from "../src/store.ts";
+
+/// Tests must not write the real data/ files.
+function testApp() {
+  return createApp({ store: new MemoryStore() });
+}
 
 test("health endpoint", async () => {
-  const app = createApp();
+  const app = testApp();
   const res = await app.handle(new Request("http://localhost/health"));
   assert.equal(res.status, 200);
   const data = (await res.json()) as { ok: boolean };
@@ -13,7 +19,7 @@ test("health endpoint", async () => {
 });
 
 test("blocklist endpoint returns signed bundle", async () => {
-  const app = createApp();
+  const app = testApp();
   const res = await app.handle(new Request("http://localhost/blocklist"));
   assert.equal(res.status, 200);
   const data = (await res.json()) as { version: string; sha256: string; signature: string; count: number };
@@ -24,7 +30,7 @@ test("blocklist endpoint returns signed bundle", async () => {
 });
 
 test("verify/google missing fields -> 400", async () => {
-  const app = createApp();
+  const app = testApp();
   const res = await app.handle(
     new Request("http://localhost/verify/google", { method: "POST", body: JSON.stringify({}) })
   );
@@ -32,7 +38,7 @@ test("verify/google missing fields -> 400", async () => {
 });
 
 test("verify/google without service account -> retryable 503, never a fake 'not purchased'", async () => {
-  const app = createApp();
+  const app = testApp();
   const res = await app.handle(
     new Request("http://localhost/verify/google", {
       method: "POST",
@@ -52,6 +58,7 @@ const ADMIN_KEY = "test-admin-key";
 function adminApp(adminKey = ADMIN_KEY, tokenKey = TOKEN_KEY) {
   return createApp({
     config: { ...loadConfig(), adminApiKey: adminKey, tokenEncryptionKeyBase64: tokenKey },
+    store: new MemoryStore(),
   });
 }
 

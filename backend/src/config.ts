@@ -1,6 +1,8 @@
 // FocusShield backend configuration. All secrets come from environment variables.
 // Never hardcode secrets; the client only ever receives the public key + tokens.
 
+import { isPlausibleVpa, normaliseVpa } from "./upi.ts";
+
 export interface AppConfig {
   port: number;
   host: string;
@@ -23,13 +25,41 @@ export interface AppConfig {
     environment: "sandbox" | "production";
   };
   databaseUrl: string;
+  /** JSON file holding entitlement records; always written, survives restarts. */
+  storePath: string;
   corsOrigin: string;
   /** Bearer secret for admin-only routes. Empty disables those routes. */
   adminApiKey: string;
+  /** Direct-UPI checkout (non-Play distribution). */
+  upi: {
+    payeeVpa: string;
+    payeeName: string;
+    amountPaise: number;
+    orderTtlMs: number;
+    /** Pending/paid orders on disk, so a restart cannot lose a payment. */
+    storePath: string;
+    /** Enabled only when a plausible payee VPA is configured. */
+    enabled: boolean;
+  };
 }
 
 function env(name: string, fallback = ""): string {
   return process.env[name] ?? fallback;
+}
+
+function upiConfig(): AppConfig["upi"] {
+  const rawVpa = env("UPI_PAYEE_VPA");
+  const payeeVpa = normaliseVpa(rawVpa);
+  const amountPaise = Math.max(100, Math.floor(Number(env("UPI_PRICE_PAISE", "19900")) || 19900));
+  const ttlMinutes = Math.max(5, Math.floor(Number(env("UPI_ORDER_TTL_MINUTES", "30")) || 30));
+  return {
+    payeeVpa,
+    payeeName: env("UPI_PAYEE_NAME", "FocusShield"),
+    amountPaise,
+    orderTtlMs: ttlMinutes * 60_000,
+    storePath: env("UPI_ORDER_STORE_PATH", "./data/upi-orders.json"),
+    enabled: isPlausibleVpa(payeeVpa),
+  };
 }
 
 export function loadConfig(): AppConfig {
@@ -58,7 +88,9 @@ export function loadConfig(): AppConfig {
       environment: env("APPLE_ENVIRONMENT", "sandbox") === "production" ? "production" : "sandbox",
     },
     databaseUrl: env("DATABASE_URL"),
+    storePath: env("STORE_PATH", "./data/store.json"),
     corsOrigin: env("CORS_ORIGIN", "http://localhost:8080"),
     adminApiKey: env("ADMIN_API_KEY"),
+    upi: upiConfig(),
   };
 }

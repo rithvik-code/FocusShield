@@ -1,6 +1,6 @@
 import { createPrivateKey, createPublicKey, sign, verify, createHash, generateKeyPairSync } from "node:crypto";
 
-export type Platform = "android" | "ios";
+export type Platform = "android" | "ios" | "upi";
 export type EntitlementStatus = "active" | "revoked" | "refunded" | "pending";
 
 export interface EntitlementPayload {

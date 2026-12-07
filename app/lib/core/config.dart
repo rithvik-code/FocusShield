@@ -28,4 +28,19 @@ class AppConfig {
 
   /// Blocklist refresh interval.
   static const Duration blocklistRefresh = Duration(hours: 24);
+
+  /// Direct-UPI checkout. NON-PLAY DISTRIBUTION ONLY: Google Play requires its
+  /// own billing for this unlock, so a Play build must leave this false.
+  /// Enable with --dart-define=UPI_CHECKOUT=true.
+  static const bool upiCheckoutEnabled =
+      bool.fromEnvironment('UPI_CHECKOUT', defaultValue: false);
+
+  /// Displayed plan price. The server decides the real amount per order; keep
+  /// this in sync with the backend's UPI_PRICE_PAISE.
+  static const int upiPricePaise =
+      int.fromEnvironment('UPI_PRICE_PAISE', defaultValue: 19900);
+
+  static String get upiPriceLabel => '₹${(upiPricePaise / 100).round()}';
+
+  static String labelForPaise(int paise) => '₹${(paise / 100).round()}';
 }
